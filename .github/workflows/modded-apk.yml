@@ -47,7 +47,13 @@ jobs:
           TAG: ${{ inputs.release_tag }}
         run: |
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "release $TAG already exists"
+            is_draft=$(gh release view "$TAG" --repo "$GH_REPO" \
+              --json isDraft --jq .isDraft)
+            if [ "$is_draft" != "true" ]; then
+              echo "release $TAG exists but is not a draft; refusing to upload" >&2
+              exit 1
+            fi
+            echo "release $TAG is a draft"
           else
             gh release create "$TAG" --repo "$GH_REPO" --draft \
               --title "$TAG" --notes "Automated test-signed draft build"
@@ -471,7 +477,13 @@ jobs:
           apk=$(find out/modded -maxdepth 1 -type f \
             -name "*-${FLAVOR}-lspatched.apk" | head -n1)
           test -n "$apk" || { echo "final APK not found"; exit 1; }
-          echo "uploading final APK"
+          is_draft=$(gh release view "$TAG" --repo "$GH_REPO" \
+            --json isDraft --jq .isDraft)
+          if [ "$is_draft" != "true" ]; then
+            echo "release $TAG is no longer a draft; refusing to upload" >&2
+            exit 1
+          fi
+          echo "uploading final APK to draft $TAG"
           gh release upload "$TAG" "$apk" --clobber --repo "$GH_REPO"
 
       - name: Report artifact size
