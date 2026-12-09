@@ -1,0 +1,493 @@
+name: Modded APK (Public)
+
+# This repository contains no source. Each job downloads the private source
+# over a read-only deploy key into src/, builds, and removes src/.git before
+# invoking the scripts. PROTECT_PRIVACY=1 keeps private paths/URLs out of logs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag (draft)
+        default: modded-9.7.25
+      abis:
+        description: ABIs for the module build (comma separated)
+        default: arm64-v8a,x86,x86_64
+      refresh_apk:
+        description: Re-download the official APK even when cached
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: 25.1.8937393
+  CMAKE_VERSION: 3.22.1
+  BUILD_TOOLS_VERSION: 33.0.2
+  APKTOOL_VERSION: 3.0.3
+  LSPATCH_VERSION: 1.2
+  APKTOOL_URL: https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar
+  LSPATCH_URL: https://github.com/JingMatrix/LSPatch/releases/download/v1.2/lspatch-v1.2-487-release.jar
+
+jobs:
+  prepare-release:
+    name: prepare-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: modded-apk-release-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Ensure draft release exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+          else
+            gh release create "$TAG" --repo "$GH_REPO" --draft \
+              --title "$TAG" --notes "Automated test-signed draft build"
+          fi
+
+  module:
+    name: module-${{ matrix.flavor }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [publicCheat, cheat]
+    concurrency:
+      group: modded-public-module-${{ matrix.flavor }}
+      cancel-in-progress: false
+    env:
+      FLAVOR: ${{ matrix.flavor }}
+      PROTECT_PRIVACY: '1'
+      STORE_FILE: test-signing.jks
+      STORE_PASSWORD: testpass
+      KEY_ALIAS: test
+      KEY_PASSWORD: testpass
+      AZURLANE_BUILD_ROOT: ${{ github.workspace }}/.azurlane-build
+      VCPKG_ROOT: ${{ github.workspace }}/.azurlane-build/vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.azurlane-build/vcpkg/archives
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/.azurlane-build/vcpkg/downloads
+      X_VCPKG_REGISTRIES_CACHE: ${{ github.workspace }}/.azurlane-build/vcpkg-registries
+      GRADLE_USER_HOME: ${{ github.workspace }}/.azurlane-build/gradle
+      TOOL_DIR: ${{ github.workspace }}/.azurlane-build/tools
+      APK_CACHE_DIR: ${{ github.workspace }}/.azurlane-build/apk
+      TMPDIR: ${{ github.workspace }}/.azurlane-build/tmp
+      CCACHE_DIR: ${{ github.workspace }}/.azurlane-build/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 2G
+      GRADLE_WORKERS: '3'
+      USE_CCACHE: '1'
+
+    steps:
+      - name: Free disk space
+        shell: bash
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc \
+            /usr/local/lib/android/sdk/emulator \
+            /usr/local/lib/android/sdk/system-images
+          if [ -d /usr/local/lib/android/sdk/ndk ]; then
+            sudo find /usr/local/lib/android/sdk/ndk -mindepth 1 -maxdepth 1 \
+              -type d -exec rm -rf {} + 2>/dev/null || true
+          fi
+          sudo apt-get clean
+          df -h
+
+      - name: Download private source
+        shell: bash
+        env:
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_REF: ${{ secrets.SOURCE_REF }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+        run: |
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SOURCE_DEPLOY_KEY" > "$HOME/.ssh/source_key"
+          chmod 600 "$HOME/.ssh/source_key"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          rm -rf src
+          GIT_SSH_COMMAND="ssh -i $HOME/.ssh/source_key -o IdentitiesOnly=yes" \
+            git clone --depth 1 --branch "$SOURCE_REF" \
+            "git@github.com:${SOURCE_REPOSITORY}.git" src
+          rm -f "$HOME/.ssh/source_key"
+          rm -rf src/.git
+
+      - name: Set up JDK 21 for packaging tools
+        id: jdk21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up JDK 17 for Gradle
+        id: jdk17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Export Java homes
+        shell: bash
+        run: |
+          echo "JAVA_HOME=${{ steps.jdk17.outputs.path }}" >> "$GITHUB_ENV"
+          echo "JAVA17_HOME=${{ steps.jdk17.outputs.path }}" >> "$GITHUB_ENV"
+          echo "JAVA21_HOME=${{ steps.jdk21.outputs.path }}" >> "$GITHUB_ENV"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-28
+            build-tools;${{ env.BUILD_TOOLS_VERSION }}
+            cmake;${{ env.CMAKE_VERSION }}
+            ndk;${{ env.NDK_VERSION }}
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Export Android environment
+        shell: bash
+        run: |
+          test -n "$ANDROID_HOME" || { echo "ANDROID_HOME is not set"; exit 1; }
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install ccache
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache
+          ccache --version
+
+      - name: Prepare vcpkg
+        id: vcpkg-setup
+        shell: bash
+        run: |
+          mkdir -p "$AZURLANE_BUILD_ROOT"
+          if [ ! -d "$VCPKG_ROOT/.git" ]; then
+            git clone --depth 1 https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          fi
+          mkdir -p "$VCPKG_ROOT/archives" "$VCPKG_ROOT/downloads" \
+                   "$X_VCPKG_REGISTRIES_CACHE"
+          if [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
+            "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+
+      - name: Restore vcpkg cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.VCPKG_ROOT }}/archives
+            ${{ env.VCPKG_ROOT }}/downloads
+            ${{ env.X_VCPKG_REGISTRIES_CACHE }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.flavor }}-v3-${{ hashFiles('src/app/src/main/cpp/vcpkg.json', 'src/app/src/main/cpp/vcpkg-configuration.json', 'src/app/src/main/cpp/ports/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
+
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.GRADLE_USER_HOME }}
+          key: gradle-${{ runner.os }}-${{ matrix.flavor }}-v3-${{ hashFiles('src/**/*.gradle*', 'src/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Restore ccache
+        id: ccache-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ matrix.flavor }}-v1-${{ hashFiles('src/app/src/main/cpp/**', 'src/xposedApps/build.gradle') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.flavor }}-v1-
+
+      - name: Restore tool cache
+        id: tool-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TOOL_DIR }}
+          key: tools-apktool${{ env.APKTOOL_VERSION }}-lspatch${{ env.LSPATCH_VERSION }}-${{ matrix.flavor }}-v1
+
+      - name: Download apktool and lspatch
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh tools
+
+      - name: Save tool cache
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TOOL_DIR }}
+          key: ${{ steps.tool-cache.outputs.cache-primary-key }}
+
+      - name: Build Xposed module
+        id: build-module
+        shell: bash
+        run: |
+          bash src/scripts/build-modded-apk.sh source
+          bash src/scripts/build-modded-apk.sh module \
+            --abis '${{ inputs.abis }}' \
+            --ccache
+
+      - name: Save vcpkg cache
+        if: always() && steps.vcpkg-setup.outcome == 'success' && steps.build-module.outcome != 'skipped' && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.VCPKG_ROOT }}/archives
+            ${{ env.VCPKG_ROOT }}/downloads
+            ${{ env.X_VCPKG_REGISTRIES_CACHE }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Save Gradle cache
+        if: always() && steps.build-module.outcome != 'skipped' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.GRADLE_USER_HOME }}
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
+      - name: Save ccache
+        if: always() && steps.build-module.outcome != 'skipped' && steps.ccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-cache.outputs.cache-primary-key }}
+
+      - name: Trim vcpkg build trees
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/packages"
+          df -h
+
+      - name: Upload module APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-apk-${{ matrix.flavor }}
+          path: src/out/apk/${{ matrix.flavor }}/*.apk
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-module-${{ matrix.flavor }}
+          if-no-files-found: ignore
+          retention-days: 3
+          path: |
+            src/out/apk/**/*.apk
+            src/xposedApps/.cxx/**/vcpkg-manifest-install.log
+
+  package:
+    name: package-${{ matrix.flavor }}
+    needs: [module, prepare-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [publicCheat, cheat]
+    concurrency:
+      group: modded-public-upload-${{ inputs.release_tag }}-${{ matrix.flavor }}
+      cancel-in-progress: false
+    env:
+      FLAVOR: ${{ matrix.flavor }}
+      PROTECT_PRIVACY: '1'
+      STORE_FILE: test-signing.jks
+      STORE_PASSWORD: testpass
+      KEY_ALIAS: test
+      KEY_PASSWORD: testpass
+      OUT_DIR: ${{ github.workspace }}/out/modded
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      AZURLANE_BUILD_ROOT: ${{ github.workspace }}/.azurlane-build
+      GRADLE_USER_HOME: ${{ github.workspace }}/.azurlane-build/gradle
+      TOOL_DIR: ${{ github.workspace }}/.azurlane-build/tools
+      APK_CACHE_DIR: ${{ github.workspace }}/.azurlane-build/apk
+      TMPDIR: ${{ github.workspace }}/.azurlane-build/tmp
+
+    steps:
+      - name: Free disk space
+        shell: bash
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc \
+            /usr/local/lib/android/sdk/emulator \
+            /usr/local/lib/android/sdk/system-images
+          if [ -d /usr/local/lib/android/sdk/ndk ]; then
+            sudo find /usr/local/lib/android/sdk/ndk -mindepth 1 -maxdepth 1 \
+              -type d -exec rm -rf {} + 2>/dev/null || true
+          fi
+          sudo apt-get clean
+          df -h
+
+      - name: Download private source
+        shell: bash
+        env:
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_REF: ${{ secrets.SOURCE_REF }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+        run: |
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SOURCE_DEPLOY_KEY" > "$HOME/.ssh/source_key"
+          chmod 600 "$HOME/.ssh/source_key"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          rm -rf src
+          GIT_SSH_COMMAND="ssh -i $HOME/.ssh/source_key -o IdentitiesOnly=yes" \
+            git clone --depth 1 --branch "$SOURCE_REF" \
+            "git@github.com:${SOURCE_REPOSITORY}.git" src
+          rm -f "$HOME/.ssh/source_key"
+          rm -rf src/.git
+
+      - name: Set up JDK 21 for packaging tools
+        id: jdk21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up JDK 17 for apksigner
+        id: jdk17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Export Java homes
+        shell: bash
+        run: |
+          echo "JAVA_HOME=${{ steps.jdk17.outputs.path }}" >> "$GITHUB_ENV"
+          echo "JAVA17_HOME=${{ steps.jdk17.outputs.path }}" >> "$GITHUB_ENV"
+          echo "JAVA21_HOME=${{ steps.jdk21.outputs.path }}" >> "$GITHUB_ENV"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-28
+            build-tools;${{ env.BUILD_TOOLS_VERSION }}
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Export Android environment
+        shell: bash
+        run: |
+          test -n "$ANDROID_HOME" || { echo "ANDROID_HOME is not set"; exit 1; }
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+      - name: Restore tool cache
+        id: tool-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TOOL_DIR }}
+          key: tools-apktool${{ env.APKTOOL_VERSION }}-lspatch${{ env.LSPATCH_VERSION }}-${{ matrix.flavor }}-v1
+
+      - name: Download apktool and lspatch
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh tools
+
+      - name: Save tool cache
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TOOL_DIR }}
+          key: ${{ steps.tool-cache.outputs.cache-primary-key }}
+
+      - name: Download module APK
+        uses: actions/download-artifact@v4
+        with:
+          name: module-apk-${{ matrix.flavor }}
+          path: module-apk
+
+      - name: Resolve module APK
+        id: module
+        shell: bash
+        run: |
+          path=$(find module-apk -type f -name '*.apk' | head -n1)
+          test -n "$path" || { echo "module APK artifact is empty"; exit 1; }
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+          echo "module: $path"
+
+      - name: Decode official APK
+        shell: bash
+        env:
+          REFRESH_APK: ${{ inputs.refresh_apk && '1' || '0' }}
+        run: bash src/scripts/build-modded-apk.sh decode
+
+      - name: Rename package
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh rename
+
+      - name: Rebuild APK without assets
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh build --clean-intermediates
+
+      - name: Merge assets
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh assets --clean-intermediates
+
+      - name: Align APK
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh align --clean-intermediates
+
+      - name: Sign APK
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh sign --clean-intermediates
+
+      - name: Forge official certificate
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh forge --clean-intermediates
+
+      - name: Apply LSPatch
+        shell: bash
+        run: |
+          bash src/scripts/build-modded-apk.sh patch \
+            --module-apk '${{ steps.module.outputs.path }}' \
+            --clean-intermediates
+
+      - name: Publish final APK
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh publish
+
+      - name: Upload APK to draft release
+        shell: bash
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          apk=$(find out/modded -maxdepth 1 -type f \
+            -name "*-${FLAVOR}-lspatched.apk" | head -n1)
+          test -n "$apk" || { echo "final APK not found"; exit 1; }
+          echo "uploading final APK"
+          gh release upload "$TAG" "$apk" --clobber --repo "$GH_REPO"
+
+      - name: Report artifact size
+        if: always()
+        shell: bash
+        run: |
+          df -h
+          find out/modded -maxdepth 1 -type f -name '*.apk' -printf '%f  %s bytes\n' 2>/dev/null || true
+
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-package-${{ matrix.flavor }}
+          if-no-files-found: ignore
+          retention-days: 3
+          path: |
+            ${{ env.AZURLANE_BUILD_ROOT }}/work/*.txt
+            ${{ env.AZURLANE_BUILD_ROOT }}/work/*.log
