@@ -464,6 +464,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         flavor: [publicCheat, cheat]
     concurrency:
@@ -574,6 +575,13 @@ jobs:
           path: ${{ env.TOOL_DIR }}
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
 
+      - name: Restore APK cache
+        id: apk-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.APK_CACHE_DIR }}
+          key: game-apk-${{ needs.check-version.outputs.version }}-${{ runner.os }}
+
       - name: Download module APK from draft release
         shell: bash
         env:
@@ -597,6 +605,13 @@ jobs:
         env:
           REFRESH_APK: ${{ inputs.refresh_apk && '1' || '0' }}
         run: bash src/scripts/build-modded-apk.sh decode
+
+      - name: Save APK cache
+        if: always() && steps.apk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.APK_CACHE_DIR }}
+          key: ${{ steps.apk-cache.outputs.cache-primary-key }}
 
       - name: Rename package
         shell: bash
