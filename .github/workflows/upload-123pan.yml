@@ -140,7 +140,32 @@ jobs:
           # The upstream 30s write timeout is too short for a remote runner.
           # Keep 5MB parts to avoid tens of thousands of API calls.
           pan123_core.UPLOAD_CHUNK_SIZE = 5 * 1024 * 1024
-          pan123_core.TIMEOUT_UPLOAD_CHUNK = 300
+          pan123_core.TIMEOUT_UPLOAD_CHUNK = 120
+
+          # A single stalled chunk used to abort the whole 2GB upload. Reuse a
+          # keep-alive session and retry each idempotent part PUT.
+          put_session = pan123_core.requests.Session()
+          put_session.trust_env = True
+          original_put = put_session.put
+
+          def put_with_retry(url, data=None, timeout=None, **kwargs):
+              last_error = None
+              for attempt in range(1, 5):
+                  try:
+                      response = original_put(url, data=data, timeout=timeout, **kwargs)
+                      if response.status_code in (429, 500, 502, 503, 504) and attempt < 4:
+                          print("chunk HTTP %d, retry %d" % (response.status_code, attempt), flush=True)
+                          time.sleep(2 * attempt)
+                          continue
+                      return response
+                  except Exception as error:
+                      last_error = error
+                      print("chunk retry %d failed: %s" % (attempt, error), flush=True)
+                      if attempt < 4:
+                          time.sleep(2 * attempt)
+              raise last_error
+
+          pan123_core.requests.put = put_with_retry
           from pan123_core import Pan123Core
 
           username = os.environ.get("PAN123_USERNAME", "").strip()
