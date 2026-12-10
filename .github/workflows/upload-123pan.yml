@@ -1,0 +1,223 @@
+name: Upload publicCheat to 123Pan
+
+# Triggered after the public build workflow completes, or manually.
+on:
+  workflow_run:
+    workflows: ["Modded APK (Public)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag (empty = latest release with the publicCheat asset)
+        default: ''
+      force:
+        description: Upload even when build-complete.json run_id does not match
+        type: boolean
+        default: false
+      test_only:
+        description: Upload a small test file instead of the 2GB APK
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upload-123pan
+  cancel-in-progress: false
+
+env:
+  TARGET_ASSET: com.bilibili.blhx.bilibiliMove-publicCheat-lspatched.apk
+  PAN123_FOLDER_NAME: ${{ secrets.PAN123_FOLDER_NAME || 'AzurLane' }}
+
+jobs:
+  upload:
+    name: upload-123pan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      PAN123_USERNAME: ${{ secrets.PAN123_USERNAME }}
+      PAN123_PASSWORD: ${{ secrets.PAN123_PASSWORD }}
+      PAN123_AUTHORIZATION: ${{ secrets.PAN123_AUTHORIZATION }}
+      PAN123_FOLDER_ID: ${{ secrets.PAN123_FOLDER_ID }}
+
+    steps:
+      - name: Resolve release
+        id: release
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+          FORCE: ${{ inputs.force && '1' || '0' }}
+          TEST_ONLY: ${{ inputs.test_only && '1' || '0' }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          echo "test_only=$TEST_ONLY" >> "$GITHUB_OUTPUT"
+          if [ "$TEST_ONLY" = "1" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "test-only upload requested"
+            exit 0
+          fi
+          TAG="${REQUESTED_TAG:-}"
+          if [ -z "$TAG" ]; then
+            gh api "repos/$GH_REPO/releases?per_page=100" > /tmp/releases.json
+            TAG=$(python3 - <<'PY'
+          import json, os, sys
+          releases = json.load(open('/tmp/releases.json'))
+          asset = os.environ['TARGET_ASSET']
+          candidates = [r for r in releases if any(a.get('name') == asset for a in r.get('assets', []))]
+          if not candidates:
+              sys.exit('no release contains ' + asset)
+          candidates.sort(key=lambda r: r.get('created_at', ''), reverse=True)
+          print(candidates[0]['tag_name'])
+          PY
+          )
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          MARKER_DIR=$(mktemp -d)
+          if ! gh release download "$TAG" --repo "$GH_REPO" \
+            --pattern build-complete.json --dir "$MARKER_DIR" --clobber 2>/dev/null; then
+            echo "release $TAG has no build-complete.json; skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$MARKER_DIR/build-complete.json")
+          MARKER_RUN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("run_id",""))' "$MARKER_DIR/build-complete.json")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG"
+          echo "marker_run_id=$MARKER_RUN"
+          if [ "$FORCE" != "1" ] && [ -n "${WORKFLOW_RUN_ID:-}" ] && [ "$MARKER_RUN" != "$WORKFLOW_RUN_ID" ]; then
+            echo "marker run_id $MARKER_RUN does not match workflow run $WORKFLOW_RUN_ID; skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Download publicCheat APK
+        if: steps.release.outputs.skip != 'true' && steps.release.outputs.test_only != '1'
+        shell: bash
+        run: |
+          mkdir -p download
+          gh release download "${{ steps.release.outputs.tag }}" --repo "$GH_REPO" \
+            --pattern "$TARGET_ASSET" --dir download --clobber
+          test -s "download/$TARGET_ASSET" || { echo "asset missing"; exit 1; }
+          ls -lh "download/$TARGET_ASSET"
+
+      - name: Prepare 123Pan client
+        if: steps.release.outputs.skip != 'true'
+        shell: bash
+        run: |
+          rm -rf /tmp/123pan
+          git clone --depth 1 https://github.com/Bao-qing/123pan.git /tmp/123pan
+          cd /tmp/123pan
+          git fetch --depth 1 origin 8df2b1f7e88d14c8f6a6d958b878e2fb886dc9e4
+          git checkout --detach FETCH_HEAD
+          python3 -m pip install --user -r requirements.txt
+
+      - name: Upload to 123Pan
+        if: steps.release.outputs.skip != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          TEST_ONLY: ${{ steps.release.outputs.test_only }}
+        run: |
+          cd /tmp/123pan
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          from pan123_core import Pan123Core
+
+          username = os.environ.get("PAN123_USERNAME", "").strip()
+          password = os.environ.get("PAN123_PASSWORD", "")
+          authorization = os.environ.get("PAN123_AUTHORIZATION", "").strip()
+          if authorization and not authorization.lower().startswith("bearer "):
+              authorization = "Bearer " + authorization
+
+          if not authorization and (not username or not password):
+              sys.exit("PAN123_AUTHORIZATION or PAN123_USERNAME/PAN123_PASSWORD is required")
+
+          core = Pan123Core()
+          loaded = core.load_config({
+              "userName": username,
+              "passWord": password,
+              "authorization": authorization,
+              "protocol": os.environ.get("PAN123_PROTOCOL", "android"),
+          })
+          if loaded["code"] != 0:
+              sys.exit("load_config failed: " + loaded["message"])
+
+          login = core.init_login_state()
+          if login["code"] != 0:
+              sys.exit("123pan login failed: " + login["message"])
+          print("123pan login ok")
+
+          folder_id = os.environ.get("PAN123_FOLDER_ID", "").strip()
+          folder_name = (os.environ.get("PAN123_FOLDER_NAME", "").strip() or "AzurLane")
+          if folder_id:
+              core.cwd_id = int(folder_id)
+              core.cwd_name_stack = [folder_name]
+          else:
+              root = core.list_dir_all(0)
+              if root["code"] != 0:
+                  sys.exit("list root failed: " + root["message"])
+              target = next(
+                  (int(item["FileId"]) for item in root["data"]["items"]
+                   if item.get("Type") == 1 and item.get("FileName") == folder_name),
+                  None,
+              )
+              if target is None:
+                  created = core.mkdir(folder_name)
+                  if created["code"] != 0:
+                      sys.exit("create folder failed: " + created["message"])
+                  root = core.list_dir_all(0)
+                  if root["code"] != 0:
+                      sys.exit("list root after mkdir failed: " + root["message"])
+                  target = next(
+                      (int(item["FileId"]) for item in root["data"]["items"]
+                       if item.get("Type") == 1 and item.get("FileName") == folder_name),
+                      None,
+                  )
+              if target is None:
+                  sys.exit("could not resolve folder id for " + folder_name)
+              core.cwd_id = target
+              core.cwd_name_stack = [folder_name]
+          print("123pan folder:", folder_name, "id:", core.cwd_id)
+
+          test_only = os.environ.get("TEST_ONLY") == "1"
+          if test_only:
+              path = "/tmp/123pan-upload-test.txt"
+              with open(path, "w", encoding="utf-8") as stream:
+                  stream.write("123pan upload test\n")
+          else:
+              version = os.environ.get("VERSION", "").strip() or "unknown"
+              source = os.path.join(os.environ["GITHUB_WORKSPACE"], "download", os.environ["TARGET_ASSET"])
+              if not os.path.isfile(source):
+                  sys.exit("downloaded APK not found: " + source)
+              path = "/tmp/AzurLane-publicCheat-" + version + "-lspatched.apk"
+              try:
+                  os.remove(path)
+              except FileNotFoundError:
+                  pass
+              os.symlink(source, path)
+
+          last = {"percent": -10}
+
+          def progress(event):
+              percent = int(event.get("percent", 0))
+              if percent >= last["percent"] + 10 or percent >= 100:
+                  print("upload %d%% %s/%s" % (percent, event.get("uploaded"), event.get("total")), flush=True)
+                  last["percent"] = percent
+
+          result = core.upload_file(path, duplicate=1, on_progress=progress)
+          print(json.dumps(result, ensure_ascii=False))
+          if result["code"] != 0:
+              sys.exit("123pan upload failed")
+          print("123pan upload complete")
+          PY
