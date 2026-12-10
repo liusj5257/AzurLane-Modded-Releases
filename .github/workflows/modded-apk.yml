@@ -5,13 +5,16 @@ name: Modded APK (Public)
 # invoking the scripts. PROTECT_PRIVACY=1 keeps private paths/URLs out of logs.
 # dump builds only the generic LSPosed module APK (arm64-v8a) and is not
 # included in the package matrix.
+# A 5-minute schedule checks the official version; builds run only when the
+# matching modded-<version> draft lacks build-complete.json. A manual run can
+# optionally watch for up to 350 minutes.
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag (draft)
-        default: modded-9.7.25
+        description: Optional release tag override (empty = modded-<official version>)
+        default: ''
       abis:
         description: ABIs for publicCheat/cheat (comma separated; dump uses arm64-v8a)
         default: arm64-v8a,x86,x86_64
@@ -19,9 +22,22 @@ on:
         description: Re-download the official APK even when cached
         type: boolean
         default: false
+      force:
+        description: Rebuild even when build-complete.json exists
+        type: boolean
+        default: false
+      watch_minutes:
+        description: Poll official version for up to this many minutes (0 = single check, max 350)
+        default: '0'
+  schedule:
+    - cron: '*/5 * * * *'
 
 permissions:
   contents: write
+
+concurrency:
+  group: modded-public-build
+  cancel-in-progress: false
 
 env:
   NDK_VERSION: 25.1.8937393
@@ -33,12 +49,113 @@ env:
   LSPATCH_URL: https://github.com/JingMatrix/LSPatch/releases/download/v1.2/lspatch-v1.2-487-release.jar
 
 jobs:
+  check-version:
+    name: check-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      version: ${{ steps.check.outputs.version }}
+      version_code: ${{ steps.check.outputs.version_code }}
+    steps:
+      - name: Check official version
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+          FORCE: ${{ inputs.force && '1' || '0' }}
+          WATCH_MINUTES: ${{ inputs.watch_minutes || '0' }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/check-game-version.py <<'PY'
+          import json
+          import re
+          import sys
+          import urllib.request
+
+          api = "https://line1-h5-pc-api.biligame.com/game/detail/gameinfo?game_base_id=97"
+          request = urllib.request.Request(
+              api,
+              headers={
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                "Chrome/120.0 Safari/537.36",
+                  "Accept": "application/json",
+                  "Referer": "https://www.biligame.com/",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=60) as response:
+              payload = (json.load(response).get("data") or {})
+
+          links = []
+          for key in ("android_download_link", "android_download_link2"):
+              value = (payload.get(key) or "").strip()
+              if value and value not in links:
+                  links.append(value)
+          if not links:
+              raise SystemExit("biligame API returned no Android download link")
+
+          url = links[0]
+          match = re.search(r"blhx_([0-9]+(?:\.[0-9]+)+)_", url)
+          version = match.group(1) if match else str(payload.get("android_pkg_ver") or "")
+          version_code = str(payload.get("android_pkg_ver") or "")
+          if not version:
+              raise SystemExit("could not determine the official version")
+          print(json.dumps({
+              "version": version,
+              "version_code": version_code,
+              "url": url,
+          }))
+          PY
+          requested_tag="${REQUESTED_TAG:-}"
+          force="${FORCE:-0}"
+          watch="${WATCH_MINUTES:-0}"
+          case "$watch" in ''|*[!0-9]*) watch=0 ;; esac
+          if [ "$watch" -gt 350 ]; then watch=350; fi
+          deadline=$(( $(date +%s) + watch * 60 ))
+          while :; do
+            meta=$(python3 /tmp/check-game-version.py)
+            version=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$meta")
+            version_code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("version_code", ""))' "$meta")
+            tag="${requested_tag:-modded-$version}"
+            changed=1
+            if [ "$force" != "1" ]; then
+              release_json=$(gh release view "$tag" --repo "$GH_REPO" \
+                --json isDraft,assets 2>/dev/null || true)
+              if [ -n "$release_json" ]; then
+                state=$(printf '%s' "$release_json" | python3 -c '
+          import json, sys
+          release = json.load(sys.stdin)
+          marker = any(asset.get("name") == "build-complete.json" for asset in release.get("assets", []))
+          print("built" if (not release.get("isDraft") or marker) else "retry")
+          ')
+                if [ "$state" = "built" ]; then changed=0; fi
+              fi
+            fi
+            echo "official_version=$version version_code=$version_code tag=$tag changed=$changed"
+            {
+              echo "changed=$([ "$changed" = "1" ] && echo true || echo false)"
+              echo "release_tag=$tag"
+              echo "version=$version"
+              echo "version_code=$version_code"
+            } >> "$GITHUB_OUTPUT"
+            if [ "$changed" = "1" ] || [ "$watch" = "0" ] || [ "$(date +%s)" -ge "$deadline" ]; then
+              exit 0
+            fi
+            sleep 300
+          done
+
   prepare-release:
     name: prepare-release
+    needs: check-version
+    if: needs.check-version.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: modded-apk-release-${{ inputs.release_tag }}
+      group: modded-apk-release-${{ needs.check-version.outputs.release_tag }}
       cancel-in-progress: false
     steps:
       - name: Ensure draft release exists
@@ -46,7 +163,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.check-version.outputs.release_tag }}
         run: |
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             is_draft=$(gh release view "$TAG" --repo "$GH_REPO" \
@@ -58,12 +175,13 @@ jobs:
             echo "release $TAG is a draft"
           else
             gh release create "$TAG" --repo "$GH_REPO" --draft \
-              --title "$TAG" --notes "Automated test-signed draft build"
+              --title "$TAG" --notes "Automated test-signed draft build for ${{ needs.check-version.outputs.version }}"
           fi
 
   module:
     name: module-${{ matrix.flavor }}
-    needs: prepare-release
+    needs: [check-version, prepare-release]
+    if: needs.check-version.outputs.changed == 'true' && needs.prepare-release.result == 'success'
     # Public repositories use GitHub's free 4-vCPU standard Linux runner.
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -76,7 +194,7 @@ jobs:
       cancel-in-progress: false
     env:
       FLAVOR: ${{ matrix.flavor }}
-      ABIS: ${{ matrix.flavor == 'dump' && 'arm64-v8a' || inputs.abis }}
+      ABIS: ${{ matrix.flavor == 'dump' && 'arm64-v8a' || (inputs.abis || 'arm64-v8a,x86,x86_64') }}
       PROTECT_PRIVACY: '1'
       STORE_FILE: test-signing.jks
       STORE_PASSWORD: testpass
@@ -138,14 +256,14 @@ jobs:
 
       - name: Set up JDK 21 for packaging tools
         id: jdk21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up JDK 17 for Gradle
         id: jdk17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -199,7 +317,7 @@ jobs:
 
       - name: Restore vcpkg cache
         id: vcpkg-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             ${{ env.VCPKG_ROOT }}/archives
@@ -211,7 +329,7 @@ jobs:
 
       - name: Restore Gradle cache
         id: gradle-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.GRADLE_USER_HOME }}
           key: gradle-${{ runner.os }}-${{ matrix.flavor }}-v3-${{ hashFiles('src/**/*.gradle*', 'src/gradle/wrapper/gradle-wrapper.properties') }}
@@ -220,7 +338,7 @@ jobs:
 
       - name: Restore ccache
         id: ccache-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-${{ runner.os }}-${{ matrix.flavor }}-v1-${{ hashFiles('src/app/src/main/cpp/**', 'src/xposedApps/build.gradle') }}
@@ -229,7 +347,7 @@ jobs:
 
       - name: Restore tool cache
         id: tool-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.TOOL_DIR }}
           key: tools-apktool${{ env.APKTOOL_VERSION }}-lspatch${{ env.LSPATCH_VERSION }}-${{ matrix.flavor }}-v1
@@ -240,7 +358,7 @@ jobs:
 
       - name: Save tool cache
         if: steps.tool-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.TOOL_DIR }}
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
@@ -258,7 +376,7 @@ jobs:
 
       - name: Save vcpkg cache
         if: always() && steps.vcpkg-setup.outcome == 'success' && steps.build-module.outcome != 'skipped' && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ${{ env.VCPKG_ROOT }}/archives
@@ -268,14 +386,14 @@ jobs:
 
       - name: Save Gradle cache
         if: always() && steps.build-module.outcome != 'skipped' && steps.gradle-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.GRADLE_USER_HOME }}
           key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Save ccache
         if: always() && steps.build-module.outcome != 'skipped' && steps.ccache-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.ccache-cache.outputs.cache-primary-key }}
@@ -291,7 +409,7 @@ jobs:
         if: success()
         shell: bash
         env:
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.check-version.outputs.release_tag }}
         run: |
           apk=$(find "src/out/apk/${FLAVOR}" -maxdepth 1 -type f -name '*.apk' | head -n1)
           test -n "$apk" || { echo "module APK not found"; exit 1; }
@@ -307,7 +425,8 @@ jobs:
 
   package:
     name: package-${{ matrix.flavor }}
-    needs: [module, prepare-release]
+    needs: [check-version, prepare-release, module]
+    if: needs.check-version.outputs.changed == 'true' && needs.prepare-release.result == 'success' && needs.module.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
@@ -315,7 +434,7 @@ jobs:
       matrix:
         flavor: [publicCheat, cheat]
     concurrency:
-      group: modded-public-upload-${{ inputs.release_tag }}-${{ matrix.flavor }}
+      group: modded-public-upload-${{ needs.check-version.outputs.release_tag }}-${{ matrix.flavor }}
       cancel-in-progress: false
     env:
       FLAVOR: ${{ matrix.flavor }}
@@ -369,14 +488,14 @@ jobs:
 
       - name: Set up JDK 21 for packaging tools
         id: jdk21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up JDK 17 for apksigner
         id: jdk17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -406,7 +525,7 @@ jobs:
 
       - name: Restore tool cache
         id: tool-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.TOOL_DIR }}
           key: tools-apktool${{ env.APKTOOL_VERSION }}-lspatch${{ env.LSPATCH_VERSION }}-${{ matrix.flavor }}-v1
@@ -417,7 +536,7 @@ jobs:
 
       - name: Save tool cache
         if: steps.tool-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.TOOL_DIR }}
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
@@ -425,7 +544,7 @@ jobs:
       - name: Download module APK from draft release
         shell: bash
         env:
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.check-version.outputs.release_tag }}
         run: |
           mkdir -p module-apk
           gh release download "$TAG" --repo "$GH_REPO" \
@@ -484,7 +603,7 @@ jobs:
       - name: Upload APK to draft release
         shell: bash
         env:
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.check-version.outputs.release_tag }}
         run: |
           apk=$(find out/modded -maxdepth 1 -type f \
             -name "*-${FLAVOR}-lspatched.apk" | head -n1)
@@ -504,3 +623,36 @@ jobs:
         run: |
           df -h
           find out/modded -maxdepth 1 -type f -name '*.apk' -printf '%f  %s bytes\n' 2>/dev/null || true
+
+  finalize:
+    name: finalize
+    needs: [check-version, prepare-release, module, package]
+    if: needs.check-version.outputs.changed == 'true' && needs.package.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Upload build completion marker
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check-version.outputs.release_tag }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+          VERSION_CODE: ${{ needs.check-version.outputs.version_code }}
+        run: |
+          cat > build-complete.json <<JSON
+          {
+            "tag": "$TAG",
+            "version": "$VERSION",
+            "version_code": "$VERSION_CODE",
+            "commit": "${{ github.sha }}",
+            "run_id": "${{ github.run_id }}",
+            "completed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          JSON
+          is_draft=$(gh release view "$TAG" --repo "$GH_REPO" --json isDraft --jq .isDraft)
+          if [ "$is_draft" != "true" ]; then
+            echo "release $TAG is not a draft; refusing to write completion marker" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" build-complete.json --clobber --repo "$GH_REPO"
