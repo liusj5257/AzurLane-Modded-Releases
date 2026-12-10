@@ -3,6 +3,8 @@ name: Modded APK (Public)
 # This repository contains no source. Each job downloads the private source
 # over a read-only deploy key into src/, builds, and removes src/.git before
 # invoking the scripts. PROTECT_PRIVACY=1 keeps private paths/URLs out of logs.
+# dump builds only the generic LSPosed module APK (arm64-v8a) and is not
+# included in the package matrix.
 
 on:
   workflow_dispatch:
@@ -11,7 +13,7 @@ on:
         description: Release tag (draft)
         default: modded-9.7.25
       abis:
-        description: ABIs for the module build (comma separated)
+        description: ABIs for publicCheat/cheat (comma separated; dump uses arm64-v8a)
         default: arm64-v8a,x86,x86_64
       refresh_apk:
         description: Re-download the official APK even when cached
@@ -62,17 +64,19 @@ jobs:
   module:
     name: module-${{ matrix.flavor }}
     needs: prepare-release
+    # Public repositories use GitHub's free 4-vCPU standard Linux runner.
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        flavor: [publicCheat, cheat]
+        flavor: [publicCheat, cheat, dump]
     concurrency:
       group: modded-public-module-${{ matrix.flavor }}
       cancel-in-progress: false
     env:
       FLAVOR: ${{ matrix.flavor }}
+      ABIS: ${{ matrix.flavor == 'dump' && 'arm64-v8a' || inputs.abis }}
       PROTECT_PRIVACY: '1'
       STORE_FILE: test-signing.jks
       STORE_PASSWORD: testpass
@@ -94,7 +98,9 @@ jobs:
       CCACHE_NOHASHDIR: 'true'
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 2G
-      GRADLE_WORKERS: '3'
+      # The free public runner has 4 vCPUs; keep both Gradle and Ninja busy.
+      GRADLE_WORKERS: '4'
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
       USE_CCACHE: '1'
 
     steps:
@@ -243,9 +249,11 @@ jobs:
         id: build-module
         shell: bash
         run: |
-          bash src/scripts/build-modded-apk.sh source
+          if [ "$FLAVOR" != "dump" ]; then
+            bash src/scripts/build-modded-apk.sh source
+          fi
           bash src/scripts/build-modded-apk.sh module \
-            --abis '${{ inputs.abis }}' \
+            --abis "$ABIS" \
             --ccache
 
       - name: Save vcpkg cache
