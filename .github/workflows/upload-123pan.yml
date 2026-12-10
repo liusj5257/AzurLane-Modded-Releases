@@ -132,6 +132,11 @@ jobs:
           import os
           import sys
 
+          import pan123_core
+          # GitHub runners are far from 123pan storage; the upstream 5MB/30s
+          # defaults time out. Use smaller parts and a longer write timeout.
+          pan123_core.UPLOAD_CHUNK_SIZE = 1024 * 1024
+          pan123_core.TIMEOUT_UPLOAD_CHUNK = 300
           from pan123_core import Pan123Core
 
           username = os.environ.get("PAN123_USERNAME", "").strip()
