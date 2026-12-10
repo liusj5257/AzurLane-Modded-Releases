@@ -58,6 +58,7 @@ jobs:
       release_tag: ${{ steps.check.outputs.release_tag }}
       version: ${{ steps.check.outputs.version }}
       version_code: ${{ steps.check.outputs.version_code }}
+      source_commit: ${{ steps.check.outputs.source_commit }}
     steps:
       - name: Check official version
         id: check
@@ -65,11 +66,31 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_REF: ${{ secrets.SOURCE_REF }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
           REQUESTED_TAG: ${{ inputs.release_tag }}
           FORCE: ${{ inputs.force && '1' || '0' }}
           WATCH_MINUTES: ${{ inputs.watch_minutes || '0' }}
         run: |
           set -euo pipefail
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SOURCE_DEPLOY_KEY" > "$HOME/.ssh/source_key"
+          chmod 600 "$HOME/.ssh/source_key"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          trap 'rm -f "$HOME/.ssh/source_key"' EXIT
+          source_head() {
+            local head
+            head=$(GIT_SSH_COMMAND="ssh -i $HOME/.ssh/source_key -o IdentitiesOnly=yes" \
+              git ls-remote "git@github.com:${SOURCE_REPOSITORY}.git" \
+              "refs/heads/${SOURCE_REF}" 2>/dev/null | awk 'NR==1 {print $1}')
+            if [ -z "$head" ]; then
+              head=$(GIT_SSH_COMMAND="ssh -i $HOME/.ssh/source_key -o IdentitiesOnly=yes" \
+                git ls-remote "git@github.com:${SOURCE_REPOSITORY}.git" \
+                "${SOURCE_REF}" 2>/dev/null | awk 'NR==1 {print $1}')
+            fi
+            printf '%s\n' "$head"
+          }
           cat > /tmp/check-game-version.py <<'PY'
           import json
           import re
@@ -121,26 +142,37 @@ jobs:
             version=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$meta")
             version_code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("version_code", ""))' "$meta")
             tag="${requested_tag:-modded-$version}"
+            source_commit=$(source_head)
+            [ -n "$source_commit" ] || {
+              echo "could not resolve source commit for ${SOURCE_REPOSITORY}@${SOURCE_REF}" >&2
+              exit 1
+            }
             changed=1
             if [ "$force" != "1" ]; then
-              release_json=$(gh release view "$tag" --repo "$GH_REPO" \
-                --json isDraft,assets 2>/dev/null || true)
-              if [ -n "$release_json" ]; then
-                state=$(printf '%s' "$release_json" | python3 -c '
+              is_draft=$(gh release view "$tag" --repo "$GH_REPO" \
+                --json isDraft --jq .isDraft 2>/dev/null || true)
+              if [ "$is_draft" = "false" ]; then
+                changed=0
+              elif [ "$is_draft" = "true" ]; then
+                marker_dir=$(mktemp -d)
+                if gh release download "$tag" --repo "$GH_REPO" \
+                  --pattern build-complete.json --dir "$marker_dir" --clobber 2>/dev/null; then
+                  marker_commit=$(python3 -c '
           import json, sys
-          release = json.load(sys.stdin)
-          marker = any(asset.get("name") == "build-complete.json" for asset in release.get("assets", []))
-          print("built" if (not release.get("isDraft") or marker) else "retry")
-          ')
-                if [ "$state" = "built" ]; then changed=0; fi
+          print(json.load(open(sys.argv[1])).get("source_commit", ""))
+          ' "$marker_dir/build-complete.json" 2>/dev/null || true)
+                  if [ "$marker_commit" = "$source_commit" ]; then changed=0; fi
+                fi
+                rm -rf "$marker_dir"
               fi
             fi
-            echo "official_version=$version version_code=$version_code tag=$tag changed=$changed"
+            echo "official_version=$version version_code=$version_code tag=$tag source_commit=$source_commit changed=$changed"
             {
               echo "changed=$([ "$changed" = "1" ] && echo true || echo false)"
               echo "release_tag=$tag"
               echo "version=$version"
               echo "version_code=$version_code"
+              echo "source_commit=$source_commit"
             } >> "$GITHUB_OUTPUT"
             if [ "$changed" = "1" ] || [ "$watch" = "0" ] || [ "$(date +%s)" -ge "$deadline" ]; then
               exit 0
@@ -195,6 +227,7 @@ jobs:
     env:
       FLAVOR: ${{ matrix.flavor }}
       ABIS: ${{ matrix.flavor == 'dump' && 'arm64-v8a' || (inputs.abis || 'arm64-v8a,x86,x86_64') }}
+      AZUR_LICENSE_KEY: ${{ secrets.AZUR_LICENSE_KEY }}
       PROTECT_PRIVACY: '1'
       STORE_FILE: test-signing.jks
       STORE_PASSWORD: testpass
@@ -639,13 +672,19 @@ jobs:
           TAG: ${{ needs.check-version.outputs.release_tag }}
           VERSION: ${{ needs.check-version.outputs.version }}
           VERSION_CODE: ${{ needs.check-version.outputs.version_code }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_REF: ${{ secrets.SOURCE_REF }}
+          SOURCE_COMMIT: ${{ needs.check-version.outputs.source_commit }}
         run: |
           cat > build-complete.json <<JSON
           {
             "tag": "$TAG",
             "version": "$VERSION",
             "version_code": "$VERSION_CODE",
-            "commit": "${{ github.sha }}",
+            "source_repository": "$SOURCE_REPOSITORY",
+            "source_ref": "$SOURCE_REF",
+            "source_commit": "$SOURCE_COMMIT",
+            "public_commit": "${{ github.sha }}",
             "run_id": "${{ github.run_id }}",
             "completed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
