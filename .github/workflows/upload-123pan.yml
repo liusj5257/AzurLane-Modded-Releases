@@ -134,11 +134,12 @@ jobs:
           import json
           import os
           import sys
+          import time
 
           import pan123_core
-          # GitHub runners are far from 123pan storage; the upstream 5MB/30s
-          # defaults time out. Use smaller parts and a longer write timeout.
-          pan123_core.UPLOAD_CHUNK_SIZE = 1024 * 1024
+          # The upstream 30s write timeout is too short for a remote runner.
+          # Keep 5MB parts to avoid tens of thousands of API calls.
+          pan123_core.UPLOAD_CHUNK_SIZE = 5 * 1024 * 1024
           pan123_core.TIMEOUT_UPLOAD_CHUNK = 300
           from pan123_core import Pan123Core
 
@@ -215,12 +216,21 @@ jobs:
                   pass
               os.symlink(source, path)
 
-          last = {"percent": -10}
+          last = {"percent": -1}
+          started = time.monotonic()
 
           def progress(event):
               percent = int(event.get("percent", 0))
-              if percent >= last["percent"] + 10 or percent >= 100:
-                  print("upload %d%% %s/%s" % (percent, event.get("uploaded"), event.get("total")), flush=True)
+              if percent >= last["percent"] + 1 or percent >= 100:
+                  uploaded = int(event.get("uploaded", 0))
+                  total = int(event.get("total", 0))
+                  elapsed = max(time.monotonic() - started, 0.001)
+                  speed = uploaded / elapsed / (1024 * 1024)
+                  print(
+                      "upload %d%% %.1f/%.1f MiB speed=%.2f MiB/s"
+                      % (percent, uploaded / 1048576.0, total / 1048576.0, speed),
+                      flush=True,
+                  )
                   last["percent"] = percent
 
           result = core.upload_file(path, duplicate=1, on_progress=progress)
