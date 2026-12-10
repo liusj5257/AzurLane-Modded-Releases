@@ -61,6 +61,7 @@ jobs:
 
   module:
     name: module-${{ matrix.flavor }}
+    needs: prepare-release
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
@@ -77,6 +78,8 @@ jobs:
       STORE_PASSWORD: testpass
       KEY_ALIAS: test
       KEY_PASSWORD: testpass
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
       AZURLANE_BUILD_ROOT: ${{ github.workspace }}/.azurlane-build
       VCPKG_ROOT: ${{ github.workspace }}/.azurlane-build/vcpkg
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.azurlane-build/vcpkg/archives
@@ -276,25 +279,23 @@ jobs:
           rm -rf "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/packages"
           df -h
 
-      - name: Upload module APK
+      - name: Upload module APK to draft release
         if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: module-apk-${{ matrix.flavor }}
-          path: src/out/apk/${{ matrix.flavor }}/*.apk
-          if-no-files-found: error
-          retention-days: 3
-
-      - name: Upload diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostics-module-${{ matrix.flavor }}
-          if-no-files-found: ignore
-          retention-days: 3
-          path: |
-            src/out/apk/**/*.apk
-            src/xposedApps/.cxx/**/vcpkg-manifest-install.log
+        shell: bash
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          apk=$(find "src/out/apk/${FLAVOR}" -maxdepth 1 -type f -name '*.apk' | head -n1)
+          test -n "$apk" || { echo "module APK not found"; exit 1; }
+          is_draft=$(gh release view "$TAG" --repo "$GH_REPO" \
+            --json isDraft --jq .isDraft)
+          if [ "$is_draft" != "true" ]; then
+            echo "release $TAG is no longer a draft; refusing to upload" >&2
+            exit 1
+          fi
+          cp -f "$apk" "$RUNNER_TEMP/module-${FLAVOR}.apk"
+          gh release upload "$TAG" "$RUNNER_TEMP/module-${FLAVOR}.apk" \
+            --clobber --repo "$GH_REPO"
 
   package:
     name: package-${{ matrix.flavor }}
@@ -413,11 +414,14 @@ jobs:
           path: ${{ env.TOOL_DIR }}
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
 
-      - name: Download module APK
-        uses: actions/download-artifact@v4
-        with:
-          name: module-apk-${{ matrix.flavor }}
-          path: module-apk
+      - name: Download module APK from draft release
+        shell: bash
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p module-apk
+          gh release download "$TAG" --repo "$GH_REPO" \
+            --pattern "module-${FLAVOR}.apk" --dir module-apk --clobber
 
       - name: Resolve module APK
         id: module
@@ -492,14 +496,3 @@ jobs:
         run: |
           df -h
           find out/modded -maxdepth 1 -type f -name '*.apk' -printf '%f  %s bytes\n' 2>/dev/null || true
-
-      - name: Upload diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostics-package-${{ matrix.flavor }}
-          if-no-files-found: ignore
-          retention-days: 3
-          path: |
-            ${{ env.AZURLANE_BUILD_ROOT }}/work/*.txt
-            ${{ env.AZURLANE_BUILD_ROOT }}/work/*.log
