@@ -8,6 +8,8 @@ name: Modded APK (Public)
 # A 5-minute schedule checks the official version; builds run only when the
 # matching modded-<version> draft lacks build-complete.json. A manual run can
 # optionally watch for up to 350 minutes.
+# base-apk downloads/decodes/signs the official APK once and caches
+# 5-forged.apk; package jobs only run LSPatch and execute in parallel.
 
 on:
   workflow_dispatch:
@@ -456,15 +458,160 @@ jobs:
           gh release upload "$TAG" "$RUNNER_TEMP/module-${FLAVOR}.apk" \
             --clobber --repo "$GH_REPO"
 
+  base-apk:
+    name: base-apk
+    needs: [check-version, prepare-release]
+    if: needs.check-version.outputs.changed == 'true' && needs.prepare-release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      PROTECT_PRIVACY: '1'
+      STORE_FILE: test-signing.jks
+      STORE_PASSWORD: testpass
+      KEY_ALIAS: test
+      KEY_PASSWORD: testpass
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      GAME_APK_URL: ${{ inputs.game_apk_url }}
+      REFRESH_APK: ${{ inputs.refresh_apk && '1' || '0' }}
+      AZURLANE_BUILD_ROOT: ${{ github.workspace }}/.azurlane-build
+      WORK_DIR: ${{ github.workspace }}/.azurlane-build/work
+      TOOL_DIR: ${{ github.workspace }}/.azurlane-build/tools
+      APK_CACHE_DIR: ${{ github.workspace }}/.azurlane-build/apk
+      TMPDIR: ${{ github.workspace }}/.azurlane-build/tmp
+
+    steps:
+      - name: Free disk space
+        shell: bash
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc \
+            /usr/local/lib/android/sdk/emulator \
+            /usr/local/lib/android/sdk/system-images
+          if [ -d /usr/local/lib/android/sdk/ndk ]; then
+            sudo find /usr/local/lib/android/sdk/ndk -mindepth 1 -maxdepth 1 \
+              -type d -exec rm -rf {} + 2>/dev/null || true
+          fi
+          sudo apt-get clean
+          df -h
+
+      - name: Download private source
+        shell: bash
+        env:
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_REF: ${{ secrets.SOURCE_REF }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+        run: |
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SOURCE_DEPLOY_KEY" > "$HOME/.ssh/source_key"
+          chmod 600 "$HOME/.ssh/source_key"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          rm -rf src
+          GIT_SSH_COMMAND="ssh -i $HOME/.ssh/source_key -o IdentitiesOnly=yes" \
+            git clone --depth 1 --branch "$SOURCE_REF" \
+            "git@github.com:${SOURCE_REPOSITORY}.git" src
+          rm -f "$HOME/.ssh/source_key"
+          rm -rf src/.git
+
+      - name: Set up JDK 21 for apktool
+        id: jdk21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up JDK 17 for apksigner
+        id: jdk17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Export Java homes
+        shell: bash
+        run: |
+          echo "JAVA_HOME=${{ steps.jdk17.outputs.path }}" >> "$GITHUB_ENV"
+          echo "JAVA17_HOME=${{ steps.jdk17.outputs.path }}" >> "$GITHUB_ENV"
+          echo "JAVA21_HOME=${{ steps.jdk21.outputs.path }}" >> "$GITHUB_ENV"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-28
+            build-tools;${{ env.BUILD_TOOLS_VERSION }}
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Export Android environment
+        shell: bash
+        run: |
+          test -n "$ANDROID_HOME" || { echo "ANDROID_HOME is not set"; exit 1; }
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+      - name: Restore tool cache
+        id: tool-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TOOL_DIR }}
+          key: tools-apktool${{ env.APKTOOL_VERSION }}-lspatch${{ env.LSPATCH_VERSION }}-base-v1
+
+      - name: Download apktool and lspatch
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh tools
+
+      - name: Save tool cache
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TOOL_DIR }}
+          key: ${{ steps.tool-cache.outputs.cache-primary-key }}
+
+      - name: Decode official APK
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh decode
+
+      - name: Rename package
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh rename
+
+      - name: Rebuild APK without assets
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh build --clean-intermediates
+
+      - name: Merge assets
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh assets --clean-intermediates
+
+      - name: Align APK
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh align --clean-intermediates
+
+      - name: Sign APK
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh sign --clean-intermediates
+
+      - name: Forge official certificate
+        shell: bash
+        run: bash src/scripts/build-modded-apk.sh forge --clean-intermediates
+
+      - name: Save forged APK cache
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.WORK_DIR }}/5-forged.apk
+            ${{ env.WORK_DIR }}/original-certificate.txt
+          key: forged-apk-${{ needs.check-version.outputs.version }}-${{ needs.check-version.outputs.source_commit }}
+
   package:
     name: package-${{ matrix.flavor }}
-    needs: [check-version, prepare-release, module]
-    if: needs.check-version.outputs.changed == 'true' && needs.prepare-release.result == 'success' && needs.module.result == 'success'
+    needs: [check-version, prepare-release, module, base-apk]
+    if: needs.check-version.outputs.changed == 'true' && needs.prepare-release.result == 'success' && needs.module.result == 'success' && needs.base-apk.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         flavor: [publicCheat, cheat]
     concurrency:
@@ -482,6 +629,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       AZURLANE_BUILD_ROOT: ${{ github.workspace }}/.azurlane-build
+      WORK_DIR: ${{ github.workspace }}/.azurlane-build/work
       GRADLE_USER_HOME: ${{ github.workspace }}/.azurlane-build/gradle
       TOOL_DIR: ${{ github.workspace }}/.azurlane-build/tools
       APK_CACHE_DIR: ${{ github.workspace }}/.azurlane-build/apk
@@ -575,12 +723,19 @@ jobs:
           path: ${{ env.TOOL_DIR }}
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
 
-      - name: Restore APK cache
-        id: apk-cache
+      - name: Restore forged APK cache
         uses: actions/cache/restore@v6
         with:
-          path: ${{ env.APK_CACHE_DIR }}
-          key: game-apk-${{ needs.check-version.outputs.version }}-${{ runner.os }}
+          path: |
+            ${{ env.WORK_DIR }}/5-forged.apk
+            ${{ env.WORK_DIR }}/original-certificate.txt
+          key: forged-apk-${{ needs.check-version.outputs.version }}-${{ needs.check-version.outputs.source_commit }}
+
+      - name: Verify forged APK cache
+        shell: bash
+        run: |
+          test -s "$WORK_DIR/5-forged.apk" || { echo "forged APK cache missing"; exit 1; }
+          test -s "$WORK_DIR/original-certificate.txt" || { echo "certificate cache missing"; exit 1; }
 
       - name: Download module APK from draft release
         shell: bash
@@ -599,43 +754,6 @@ jobs:
           test -n "$path" || { echo "module APK artifact is empty"; exit 1; }
           echo "path=$path" >> "$GITHUB_OUTPUT"
           echo "module: $path"
-
-      - name: Decode official APK
-        shell: bash
-        env:
-          REFRESH_APK: ${{ inputs.refresh_apk && '1' || '0' }}
-        run: bash src/scripts/build-modded-apk.sh decode
-
-      - name: Save APK cache
-        if: always() && steps.apk-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.APK_CACHE_DIR }}
-          key: ${{ steps.apk-cache.outputs.cache-primary-key }}
-
-      - name: Rename package
-        shell: bash
-        run: bash src/scripts/build-modded-apk.sh rename
-
-      - name: Rebuild APK without assets
-        shell: bash
-        run: bash src/scripts/build-modded-apk.sh build --clean-intermediates
-
-      - name: Merge assets
-        shell: bash
-        run: bash src/scripts/build-modded-apk.sh assets --clean-intermediates
-
-      - name: Align APK
-        shell: bash
-        run: bash src/scripts/build-modded-apk.sh align --clean-intermediates
-
-      - name: Sign APK
-        shell: bash
-        run: bash src/scripts/build-modded-apk.sh sign --clean-intermediates
-
-      - name: Forge official certificate
-        shell: bash
-        run: bash src/scripts/build-modded-apk.sh forge --clean-intermediates
 
       - name: Apply LSPatch
         shell: bash
