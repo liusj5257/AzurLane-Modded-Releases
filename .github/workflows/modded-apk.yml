@@ -481,7 +481,19 @@ jobs:
       TMPDIR: ${{ github.workspace }}/.azurlane-build/tmp
 
     steps:
+      # Version-only reuse is intentional: source/module changes should not
+      # rebuild the official APK base. Bump v1 when base generation changes.
+      - name: Restore forged APK cache
+        id: forged-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.WORK_DIR }}/5-forged.apk
+            ${{ env.WORK_DIR }}/original-certificate.txt
+          key: forged-apk-v1-${{ needs.check-version.outputs.version }}
+
       - name: Free disk space
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           df -h
@@ -496,6 +508,7 @@ jobs:
           df -h
 
       - name: Download private source
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
@@ -514,6 +527,7 @@ jobs:
           rm -rf src/.git
 
       - name: Set up JDK 21 for apktool
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         id: jdk21
         uses: actions/setup-java@v6
         with:
@@ -521,6 +535,7 @@ jobs:
           java-version: '21'
 
       - name: Set up JDK 17 for apksigner
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         id: jdk17
         uses: actions/setup-java@v6
         with:
@@ -528,6 +543,7 @@ jobs:
           java-version: '17'
 
       - name: Export Java homes
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           echo "JAVA_HOME=${{ steps.jdk17.outputs.path }}" >> "$GITHUB_ENV"
@@ -535,6 +551,7 @@ jobs:
           echo "JAVA21_HOME=${{ steps.jdk21.outputs.path }}" >> "$GITHUB_ENV"
 
       - name: Set up Android SDK
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         uses: android-actions/setup-android@v4
         with:
           packages: >-
@@ -545,12 +562,14 @@ jobs:
           log-accepted-android-sdk-licenses: false
 
       - name: Export Android environment
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           test -n "$ANDROID_HOME" || { echo "ANDROID_HOME is not set"; exit 1; }
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
 
       - name: Restore tool cache
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         id: tool-cache
         uses: actions/cache/restore@v6
         with:
@@ -558,51 +577,60 @@ jobs:
           key: tools-apktool${{ env.APKTOOL_VERSION }}-lspatch${{ env.LSPATCH_VERSION }}-base-v1
 
       - name: Download apktool and lspatch
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash src/scripts/build-modded-apk.sh tools
 
       - name: Save tool cache
-        if: steps.tool-cache.outputs.cache-hit != 'true'
+        if: steps.forged-cache.outputs.cache-hit != 'true' && steps.tool-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.TOOL_DIR }}
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
 
       - name: Decode official APK
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash src/scripts/build-modded-apk.sh decode
 
       - name: Rename package
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash src/scripts/build-modded-apk.sh rename
 
       - name: Rebuild APK without assets
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash src/scripts/build-modded-apk.sh build --clean-intermediates
 
       - name: Merge assets
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash src/scripts/build-modded-apk.sh assets --clean-intermediates
 
       - name: Align APK
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash src/scripts/build-modded-apk.sh align --clean-intermediates
 
       - name: Sign APK
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash src/scripts/build-modded-apk.sh sign --clean-intermediates
 
       - name: Forge official certificate
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash src/scripts/build-modded-apk.sh forge --clean-intermediates
 
       - name: Save forged APK cache
+        if: steps.forged-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
             ${{ env.WORK_DIR }}/5-forged.apk
             ${{ env.WORK_DIR }}/original-certificate.txt
-          key: forged-apk-${{ needs.check-version.outputs.version }}-${{ needs.check-version.outputs.source_commit }}
+          key: forged-apk-v1-${{ needs.check-version.outputs.version }}
 
   package:
     name: package-${{ matrix.flavor }}
@@ -729,7 +757,7 @@ jobs:
           path: |
             ${{ env.WORK_DIR }}/5-forged.apk
             ${{ env.WORK_DIR }}/original-certificate.txt
-          key: forged-apk-${{ needs.check-version.outputs.version }}-${{ needs.check-version.outputs.source_commit }}
+          key: forged-apk-v1-${{ needs.check-version.outputs.version }}
 
       - name: Verify forged APK cache
         shell: bash
