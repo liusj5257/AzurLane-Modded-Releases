@@ -125,6 +125,9 @@ jobs:
         env:
           VERSION: ${{ steps.release.outputs.version }}
           TEST_ONLY: ${{ steps.release.outputs.test_only }}
+          HTTP_PROXY: ${{ secrets.PAN123_PROXY_URL }}
+          HTTPS_PROXY: ${{ secrets.PAN123_PROXY_URL }}
+          NO_PROXY: github.com,api.github.com,objects.githubusercontent.com
         run: |
           cd /tmp/123pan
           python3 - <<'PY'
