@@ -146,7 +146,7 @@ jobs:
             tag="${requested_tag:-modded-$version}"
             source_commit=$(source_head)
             [ -n "$source_commit" ] || {
-              echo "could not resolve source commit for ${SOURCE_REPOSITORY}@${SOURCE_REF}" >&2
+              echo "could not resolve the private source commit" >&2
               exit 1
             }
             changed=1
@@ -229,6 +229,7 @@ jobs:
     env:
       FLAVOR: ${{ matrix.flavor }}
       ABIS: ${{ matrix.flavor == 'dump' && 'arm64-v8a' || (inputs.abis || 'arm64-v8a,x86,x86_64') }}
+      DIRECT_LIB_DIR: ${{ github.workspace }}/.azurlane-build/direct-lib/${{ matrix.flavor }}
       AZUR_LICENSE_KEY: ${{ secrets.AZUR_LICENSE_KEY }}
       PROTECT_PRIVACY: '1'
       STORE_FILE: test-signing.jks
@@ -408,6 +409,26 @@ jobs:
           bash src/scripts/build-modded-apk.sh module \
             --abis "$ABIS" \
             --ccache
+
+      - name: Restore direct-injection lib cache
+        id: direct-lib-cache
+        if: matrix.flavor != 'dump'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.DIRECT_LIB_DIR }}
+          key: direct-lib-${{ github.run_id }}-${{ matrix.flavor }}
+
+      - name: Build direct-injection lib
+        if: matrix.flavor != 'dump' && steps.direct-lib-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash src/scripts/build-direct-lib.sh "$FLAVOR" "$ABIS"
+
+      - name: Save direct-injection lib cache
+        if: matrix.flavor != 'dump' && steps.direct-lib-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.DIRECT_LIB_DIR }}
+          key: ${{ steps.direct-lib-cache.outputs.cache-primary-key }}
 
       - name: Save vcpkg cache
         if: always() && steps.vcpkg-setup.outcome == 'success' && steps.build-module.outcome != 'skipped' && steps.vcpkg-cache.outputs.cache-hit != 'true'
@@ -633,7 +654,7 @@ jobs:
           key: forged-apk-v1-${{ needs.check-version.outputs.version }}
 
   package:
-    name: package-${{ matrix.flavor }}
+    name: package-${{ matrix.flavor }}-${{ matrix.mode }}
     needs: [check-version, prepare-release, module, base-apk]
     if: needs.check-version.outputs.changed == 'true' && needs.prepare-release.result == 'success' && needs.module.result == 'success' && needs.base-apk.result == 'success'
     runs-on: ubuntu-latest
@@ -642,11 +663,14 @@ jobs:
       fail-fast: false
       matrix:
         flavor: [publicCheat, cheat]
+        mode: [lspatch, direct]
     concurrency:
-      group: modded-public-upload-${{ needs.check-version.outputs.release_tag }}-${{ matrix.flavor }}
+      group: modded-public-upload-${{ needs.check-version.outputs.release_tag }}-${{ matrix.flavor }}-${{ matrix.mode }}
       cancel-in-progress: false
     env:
       FLAVOR: ${{ matrix.flavor }}
+      MODE: ${{ matrix.mode }}
+      DIRECT_LIB_DIR: ${{ github.workspace }}/.azurlane-build/direct-lib/${{ matrix.flavor }}
       PROTECT_PRIVACY: '1'
       STORE_FILE: test-signing.jks
       STORE_PASSWORD: testpass
@@ -765,7 +789,15 @@ jobs:
           test -s "$WORK_DIR/5-forged.apk" || { echo "forged APK cache missing"; exit 1; }
           test -s "$WORK_DIR/original-certificate.txt" || { echo "certificate cache missing"; exit 1; }
 
+      - name: Restore direct-injection lib cache
+        if: matrix.mode == 'direct'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.DIRECT_LIB_DIR }}
+          key: direct-lib-${{ github.run_id }}-${{ matrix.flavor }}
+
       - name: Download module APK from draft release
+        if: matrix.mode == 'lspatch'
         shell: bash
         env:
           TAG: ${{ needs.check-version.outputs.release_tag }}
@@ -776,6 +808,7 @@ jobs:
 
       - name: Resolve module APK
         id: module
+        if: matrix.mode == 'lspatch'
         shell: bash
         run: |
           path=$(find module-apk -type f -name '*.apk' | head -n1)
@@ -784,6 +817,7 @@ jobs:
           echo "module: $path"
 
       - name: Apply LSPatch
+        if: matrix.mode == 'lspatch'
         shell: bash
         run: |
           bash src/scripts/build-modded-apk.sh patch \
@@ -791,17 +825,34 @@ jobs:
             --clean-intermediates
 
       - name: Publish final APK
+        if: matrix.mode == 'lspatch'
         shell: bash
         run: bash src/scripts/build-modded-apk.sh publish
+
+      - name: Apply direct injection
+        if: matrix.mode == 'direct'
+        shell: bash
+        run: |
+          bash src/scripts/build-direct-apk.sh \
+            --flavor "$FLAVOR" \
+            --source-apk "$WORK_DIR/5-forged.apk" \
+            --lib-dir "$DIRECT_LIB_DIR" \
+            --clean-intermediates
 
       - name: Upload APK to draft release
         shell: bash
         env:
           TAG: ${{ needs.check-version.outputs.release_tag }}
+          MODE: ${{ matrix.mode }}
         run: |
-          apk=$(find out/modded -maxdepth 1 -type f \
-            -name "*-${FLAVOR}-lspatched.apk" | head -n1)
-          test -n "$apk" || { echo "final APK not found"; exit 1; }
+          set -euo pipefail
+          case "$MODE" in
+            lspatch) pattern="*-${FLAVOR}-lspatched.apk" ;;
+            direct) pattern="*-${FLAVOR}-direct.apk" ;;
+            *) echo "unknown package mode: $MODE" >&2; exit 1 ;;
+          esac
+          apk=$(find out/modded -maxdepth 1 -type f -name "$pattern" | head -n1)
+          test -n "$apk" || { echo "final APK not found for mode $MODE"; exit 1; }
           is_draft=$(gh release view "$TAG" --repo "$GH_REPO" \
             --json isDraft --jq .isDraft)
           if [ "$is_draft" != "true" ]; then
@@ -833,17 +884,16 @@ jobs:
           TAG: ${{ needs.check-version.outputs.release_tag }}
           VERSION: ${{ needs.check-version.outputs.version }}
           VERSION_CODE: ${{ needs.check-version.outputs.version_code }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-          SOURCE_REF: ${{ secrets.SOURCE_REF }}
           SOURCE_COMMIT: ${{ needs.check-version.outputs.source_commit }}
         run: |
+          # This asset is public.  Never write the private repository name or
+          # private branch name here; only the commit id is needed by the
+          # source-commit comparison in check-version.
           cat > build-complete.json <<JSON
           {
             "tag": "$TAG",
             "version": "$VERSION",
             "version_code": "$VERSION_CODE",
-            "source_repository": "$SOURCE_REPOSITORY",
-            "source_ref": "$SOURCE_REF",
             "source_commit": "$SOURCE_COMMIT",
             "public_commit": "${{ github.sha }}",
             "run_id": "${{ github.run_id }}",
