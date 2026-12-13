@@ -28,6 +28,10 @@ on:
         description: Rebuild even when build-complete.json exists
         type: boolean
         default: false
+      force_repack:
+        description: Force native lib and package rebuild after changing the 32-hex AZUR_LICENSE_KEY secret
+        type: boolean
+        default: false
       watch_minutes:
         description: Poll official version for up to this many minutes (0 = single check, max 350)
         default: '0'
@@ -73,6 +77,7 @@ jobs:
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
           REQUESTED_TAG: ${{ inputs.release_tag }}
           FORCE: ${{ inputs.force && '1' || '0' }}
+          REPACK: ${{ inputs.force_repack && '1' || '0' }}
           WATCH_MINUTES: ${{ inputs.watch_minutes || '0' }}
         run: |
           set -euo pipefail
@@ -135,9 +140,14 @@ jobs:
           PY
           requested_tag="${REQUESTED_TAG:-}"
           force="${FORCE:-0}"
+          repack="${REPACK:-0}"
+          if [ "$repack" = "1" ]; then
+            force=1
+          fi
           watch="${WATCH_MINUTES:-0}"
           case "$watch" in ''|*[!0-9]*) watch=0 ;; esac
           if [ "$watch" -gt 350 ]; then watch=350; fi
+          echo "force=$force repack=$repack"
           deadline=$(( $(date +%s) + watch * 60 ))
           while :; do
             meta=$(python3 /tmp/check-game-version.py)
