@@ -1,0 +1,207 @@
+name: Upload to Quark
+
+# Runs after a successful "Modded APK (Public)" build and uploads the
+# publicCheat direct-injection APK from the draft release to Quark Pan using
+# kuake_cli (https://github.com/zhangjingwei/kuake_cli).
+# Required secrets: KUAKE_COOKIE (or KUAKE_PUS + KUAKE_PUUS).
+# Optional secret: KUAKE_FOLDER_NAME (default: AzurLane).
+
+on:
+  workflow_run:
+    workflows: ["Modded APK (Public)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag (empty = latest release with the publicCheat direct APK)
+        default: ''
+      force:
+        description: Upload even when build-complete.json run_id does not match
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upload-quark
+  cancel-in-progress: false
+
+env:
+  KUAKE_VERSION: v1.6.0
+  TARGET_ASSET: com.bilibili.blhx.bilibiliMove-publicCheat-direct.apk
+
+jobs:
+  upload:
+    name: upload-quark
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    env:
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Resolve release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+          FORCE: ${{ inputs.force && '1' || '0' }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          TAG="${REQUESTED_TAG:-}"
+          if [ -z "$TAG" ]; then
+            gh api "repos/$GH_REPO/releases?per_page=100" > /tmp/releases.json
+            TAG=$(python3 - "$TARGET_ASSET" <<'PY'
+          import json
+          import sys
+
+          asset = sys.argv[1]
+          releases = json.load(open('/tmp/releases.json'))
+          candidates = [
+              r for r in releases
+              if any(a.get('name') == asset for a in r.get('assets', []))
+          ]
+          if not candidates:
+              sys.exit('no release contains ' + asset)
+          candidates.sort(key=lambda r: r.get('created_at', ''), reverse=True)
+          print(candidates[0]['tag_name'])
+          PY
+          )
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          MARKER_DIR=$(mktemp -d)
+          if ! gh release download "$TAG" --repo "$GH_REPO" \
+            --pattern build-complete.json --dir "$MARKER_DIR" --clobber 2>/dev/null; then
+            echo "release $TAG has no build-complete.json; skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$MARKER_DIR/build-complete.json")
+          MARKER_RUN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("run_id",""))' "$MARKER_DIR/build-complete.json")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG"
+          echo "marker_run_id=$MARKER_RUN"
+          if [ "$FORCE" != "1" ] && [ -n "${WORKFLOW_RUN_ID:-}" ] && [ "$MARKER_RUN" != "$WORKFLOW_RUN_ID" ]; then
+            echo "marker run_id $MARKER_RUN does not match workflow run $WORKFLOW_RUN_ID; skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Download publicCheat direct APK
+        if: steps.release.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p download
+          gh release download "$TAG" --repo "$GH_REPO" \
+            --pattern "$TARGET_ASSET" --dir download --clobber
+          test -s "download/$TARGET_ASSET" || { echo "asset missing: $TARGET_ASSET"; exit 1; }
+          ls -lh "download/$TARGET_ASSET"
+
+      - name: Install kuake CLI
+        if: steps.release.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -o "$RUNNER_TEMP/bin/kuake" \
+            "https://github.com/zhangjingwei/kuake_cli/releases/download/${KUAKE_VERSION}/kuake-${KUAKE_VERSION}-linux-amd64"
+          chmod +x "$RUNNER_TEMP/bin/kuake"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/kuake" version
+
+      - name: Upload to Quark
+        if: steps.release.outputs.skip != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          KUAKE_COOKIE: ${{ secrets.KUAKE_COOKIE }}
+          KUAKE_PUS: ${{ secrets.KUAKE_PUS }}
+          KUAKE_PUUS: ${{ secrets.KUAKE_PUUS }}
+          KUAKE_FOLDER_NAME: ${{ secrets.KUAKE_FOLDER_NAME || 'AzurLane' }}
+          KUAKE_LOAD_DOTENV: '0'
+          KUAKE_UPLOAD_PARALLEL: '4'
+        run: |
+          set -euo pipefail
+          if [ -z "${KUAKE_COOKIE:-}" ] && [ -z "${KUAKE_PUS:-}" ] && [ -z "${KUAKE_PUUS:-}" ]; then
+            echo "KUAKE_COOKIE or KUAKE_PUS/KUAKE_PUUS secret is required" >&2
+            exit 1
+          fi
+          check_result() {
+            python3 - "$1" <<'PY'
+          import json
+          import sys
+
+          try:
+              payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception:
+              payload = {}
+          if not payload.get("success"):
+              print(payload.get("code") or "UNKNOWN_ERROR")
+              raise SystemExit(0)
+          print("ok")
+          PY
+          }
+          version="${VERSION:-unknown}"
+          filename="AzurLane-publicCheat-${version}-direct.apk"
+          mv "download/$TARGET_ASSET" "download/$filename"
+          folder_name="${KUAKE_FOLDER_NAME:-AzurLane}"
+          umask 077
+          kuake list "/" > /tmp/kuake-root.json
+          state=$(python3 - "$folder_name" /tmp/kuake-root.json <<'PY'
+          import json
+          import sys
+
+          name, path = sys.argv[1], sys.argv[2]
+          try:
+              payload = json.load(open(path, encoding="utf-8"))
+          except Exception:
+              print("error")
+              raise SystemExit(0)
+          if not payload.get("success"):
+              print("error")
+              raise SystemExit(0)
+          items = (payload.get("data") or {}).get("list") or []
+          found = any(item.get("file_name") == name and item.get("dir") for item in items)
+          print("exists" if found else "missing")
+          PY
+          )
+          case "$state" in
+            exists) ;;
+            missing)
+              echo "creating Quark folder"
+              kuake create "$folder_name" "/" > /tmp/kuake-create.json
+              result=$(check_result /tmp/kuake-create.json)
+              if [ "$result" != "ok" ]; then
+                echo "failed to create Quark folder: $result" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "failed to list Quark root" >&2
+              exit 1
+              ;;
+          esac
+          dest="/${folder_name}/${filename}"
+          echo "uploading $filename to Quark"
+          if ! kuake upload "download/$filename" "$dest" --policy overwrite \
+            > /tmp/kuake-upload.json; then
+            echo "Quark upload failed" >&2
+            exit 1
+          fi
+          result=$(check_result /tmp/kuake-upload.json)
+          if [ "$result" != "ok" ]; then
+            echo "Quark upload failed: $result" >&2
+            exit 1
+          fi
+          echo "upload complete: $filename"
