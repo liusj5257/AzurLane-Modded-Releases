@@ -74,6 +74,7 @@ jobs:
           )
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
           MARKER_DIR=$(mktemp -d)
           if ! gh release download "$TAG" --repo "$GH_REPO" \
             --pattern build-complete.json --dir "$MARKER_DIR" --clobber 2>/dev/null; then
